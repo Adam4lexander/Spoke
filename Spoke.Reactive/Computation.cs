@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace Spoke {
 
     /// <summary>
-    /// Abstract base class for the reactive epochs: Effect, Phase and Reaction
+    /// Abstract base class for all reactive objects
     /// A Computation is a reactive action which runs when any of its triggers fire
     /// Supports both static and dynamic trigger subscriptions
     /// - Static triggers are subscribed once, when the computation is created
@@ -39,7 +39,7 @@ namespace Spoke {
             => tracker.AddDynamic(trigger);
     }
 
-    // Manages trigger subscriptions for a Computation or a Memo
+    // Manages dynamic trigger subscriptions for a Computation
     // Dependencies are matched to slots by position, so a run that reads the same dependencies in
     // the same order rebinds nothing. Reading one twice simply takes two slots
     internal class DependencyTracker : IDisposable {
