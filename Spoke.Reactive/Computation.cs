@@ -94,12 +94,10 @@ namespace Spoke {
             staticSlots.Clear(); dynamicSlots.Clear();
         }
 
-        // Spoke's own triggers and signals tell their dependants before they call any subscriber.
-        // Anything else that implements ITrigger can only be subscribed to
         Slot Bind(ITrigger trigger, Action action) {
             return new Slot {
                 Trigger = trigger,
-                Handle = trigger is Trigger.Friend friend ? friend.AddDependant(action) : trigger.Subscribe(action),
+                Handle = trigger.Subscribe(action),
                 Link = link != null ? link(trigger) : default
             };
         }

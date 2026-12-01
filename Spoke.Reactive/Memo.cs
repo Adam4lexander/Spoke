@@ -231,7 +231,7 @@ namespace Spoke {
         SpokeHandle LinkUpstream(ITrigger trigger) {
             if (!(trigger is Memo memo)) return default;
             if (memo.invalidated == null) memo.invalidated = Trigger.Create();
-            return (memo.invalidated as Trigger.Friend).AddDependant(_markCheck);
+            return memo.invalidated.Subscribe(_markCheck);
         }
 
         void RunCleanups() {
@@ -266,7 +266,7 @@ namespace Spoke {
     /// It takes a selector function (type MemoBlock<T>) which returns the new value
     /// It's best used for pure functions of other signals, ie: s.Memo(s => s.D(A) + s.D(B))
     /// </summary>
-    public sealed class Memo<T> : Memo, ISignal<T>, Trigger.Friend {
+    public sealed class Memo<T> : Memo, ISignal<T> {
         Trigger<T> trigger = new Trigger<T>();
         MemoBlock<T> selector;
         T value;
@@ -296,13 +296,8 @@ namespace Spoke {
             trigger.Invoke(value);
         }
 
-        // Subscribing or depending runs the memo if it hasn't yet. Until it has run, it doesn't
-        // know its dependencies, so it couldn't notice a change
-
-        SpokeHandle Trigger.Friend.AddDependant(Action action) {
-            EnsureFresh(rethrowFault: false);
-            return (trigger as Trigger.Friend).AddDependant(action);
-        }
+        // Subscribing runs the memo if it hasn't yet. Until it has run, it doesn't know its
+        // dependencies, so it couldn't notice a change
 
         /// <summary>Subscribes to value changes, returns unsubscribe handle</summary>
         public SpokeHandle Subscribe(Action action) {

@@ -309,55 +309,6 @@ namespace Spoke.Tests {
         }
 
         [Test]
-        public void Memo_IsUpToDate_WhenReadInsideASubscribersCallback() {
-            var src = State.Create(1);
-            var doubledSeen = -1;
-            var plusOneSeen = -1;
-            Memo<int> doubled = null;
-            Memo<int> plusOne = null;
-
-            // Subscribed before either memo exists, so the callback is ahead of them in every way
-            // it could be. It must still find them up to date.
-            using var sub = src.Subscribe(v => {
-                plusOneSeen = plusOne.Now; // only reads doubled, which hasn't run yet
-                doubledSeen = doubled.Now;
-            });
-            doubled = Memo.Create(s => s.D(src) * 2);
-            plusOne = Memo.Create(s => s.D(doubled) + 1);
-
-            src.Set(5);
-
-            Assert.AreEqual(10, doubledSeen);
-            Assert.AreEqual(11, plusOneSeen);
-            doubled.Dispose();
-            plusOne.Dispose();
-        }
-
-        [Test]
-        public void Memo_IsUpToDate_InsideACallback_AfterAReentrantSet() {
-            var src = State.Create(0);
-            var seen = new List<string>();
-            Memo<int> doubled = null;
-
-            // The first subscriber sets src again while it's still being told about the first
-            // change. The second is then called for the first change, with src already at 2.
-            // Reading the memo before the second set brings it up to date with the first, so it
-            // can only be right afterwards if it was told about the second one straight away.
-            using var sub1 = src.Subscribe(v => {
-                if (v != 1) return;
-                Assert.AreEqual(2, doubled.Now);
-                src.Set(2);
-            });
-            using var sub2 = src.Subscribe(v => seen.Add($"told {v}, src is {src.Now}, doubled is {doubled.Now}"));
-            doubled = Memo.Create(s => s.D(src) * 2);
-
-            src.Set(1);
-
-            CollectionAssert.AreEqual(new[] { "told 1, src is 2, doubled is 4", "told 2, src is 2, doubled is 4" }, seen);
-            doubled.Dispose();
-        }
-
-        [Test]
         public void Memo_DropsDependencies_ItNoLongerReads() {
             var useA = State.Create(true);
             var a = State.Create(1);

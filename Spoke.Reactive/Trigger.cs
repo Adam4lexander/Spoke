@@ -26,11 +26,6 @@ namespace Spoke {
     /// </summary>
     public abstract class Trigger : ITrigger {
 
-        // Internal methods used by the reactive objects that depend on a trigger: effects and memos.
-        internal interface Friend {
-            SpokeHandle AddDependant(Action action);
-        }
-
         /// <summary>Dummy payload type for Trigger.Create()</summary>
         public struct Unit { }
 
@@ -64,21 +59,15 @@ namespace Spoke {
     /// <summary>
     /// Concrete implementation of Trigger with event payload of type T
     /// </summary>
-    public sealed class Trigger<T> : Trigger, ITrigger<T>, Trigger.Friend {
-        // Subscribers, in subscribe order. A dispatch walks its own copy, so they're free to come
-        // and go while it runs.
-        SlotList subs = new SlotList();
-        List<Subscription> dispatchList;
+    public sealed class Trigger<T> : Trigger, ITrigger<T> {
+        static SpokePool<List<long>> longListPool = SpokePool<List<long>>.Create(l => l.Clear());
 
-        // Dependants are the reactive objects that depend on this trigger. They're kept apart from
-        // the subscribers, because they're told first: the moment the trigger is invoked, and
-        // before any subscriber is called. All a dependant does about it is mark or schedule
-        // itself. So by the time a subscriber's callback runs, everything that depends on the
-        // trigger already knows it fired, and no callback can catch a memo that's out of date.
-        // Null until the first is added.
-        SlotList dependants;
-        int notifyDepth;
-        Action<long> _removeDependant;
+        // Subscriptions in subscribe order. Unsubscribing tombstones a slot (nulling its action)
+        // rather than removing it; Compact() sweeps the tombstones out. Dispatches walk their own
+        // copy, so the slots are free to move at any time.
+        List<Subscription> subs = new List<Subscription>();
+        List<Subscription> dispatchList;
+        int deadCount;
 
         Queue<T> events = new Queue<T>();   // Event queue in case of re-entrant invokes
         Action<long> _unsub;
@@ -118,19 +107,16 @@ namespace Spoke {
 
         /// <summary>SpokeHandle.Dispose() is preferred, as it is more efficient</summary>
         public override void Unsubscribe(Action action) {
-            subs.Remove(action);
+            Unsub(action);
         }
 
         /// <summary>SpokeHandle.Dispose() is preferred, as it is more efficient</summary>
         public void Unsubscribe(Action<T> action) {
-            subs.Remove(action);
+            Unsub(action);
         }
 
-        // Tell the dependants, then flush the event queue, dispatching each event to the subscribers
+        // Flush the event queue, dispatching each event to the subscribers
         void Flush() {
-            // Dependants don't wait in the queue like events do. Even a re-entrant invoke, which
-            // has to wait its turn to reach the subscribers, tells the dependants right away.
-            NotifyDependants();
             if (isFlushing) return;
             isFlushing = true;
             try {
@@ -139,7 +125,7 @@ namespace Spoke {
                 }
             } finally {
                 isFlushing = false;
-                subs.Compact();
+                Compact();
             }
         }
 
@@ -149,7 +135,7 @@ namespace Spoke {
         void Dispatch(T evt) {
             var subList = dispatchList ?? (dispatchList = new List<Subscription>());
             subList.Clear();        // No-op unless the previous dispatch was cut short
-            subs.CopyTo(subList);   // Tombstones come along; their null action no-ops in Invoke
+            subList.AddRange(subs); // Tombstones come along; their null action no-ops in Invoke
             for (var i = 0; i < subList.Count; i++) {
                 try {
                     subList[i].Invoke(evt);
@@ -160,50 +146,58 @@ namespace Spoke {
             subList.Clear(); // Also drops the copied action refs, so the copy retains nothing
         }
 
-        // Dependants take no payload, so there's no event to queue or list to copy. Nothing they
-        // do can change the list beyond leaving a tombstone, which keeps the indices good.
-        void NotifyDependants() {
-            if (dependants == null) return;
-            var count = dependants.Count; // Any added during the pass aren't told this time
-            notifyDepth++;
-            try {
-                for (var i = 0; i < count; i++) {
-                    try {
-                        (dependants[i].Fn as Action)?.Invoke();
-                    } catch (Exception ex) {
-                        SpokeError.Log("Trigger dependant error", ex);
-                    }
+        void Unsub(Delegate action) {
+            var idList = longListPool.Get();
+            for (var i = 0; i < subs.Count; i++) {
+                var sub = subs[i];
+                if (sub.Fn == action) {
+                    idList.Add(sub.Id);
                 }
-            } finally {
-                notifyDepth--;
             }
+            foreach (var id in idList) {
+                Unsub(id);
+            }
+            longListPool.Return(idList);
         }
 
-        SpokeHandle Friend.AddDependant(Action action) {
-            if (dependants == null) {
-                dependants = new SlotList();
-                _removeDependant = dependants.Remove;
-            }
-            // Not during a pass, as a sweep would move slots it has yet to reach
-            if (notifyDepth == 0) dependants.Compact();
-            var id = idCount++;
-            dependants.Add(new Subscription { Id = id, Fn = action });
-            return SpokeHandle.Of(id, _removeDependant);
-        }
-
+        // Ids ascend with slot order, so the slot can be found by binary search
         protected override void Unsub(long id) {
-            subs.Remove(id); // An in-flight dispatch still holds its own copy
+            var lo = 0;
+            var hi = subs.Count - 1;
+            while (lo <= hi) {
+                var mid = (int)(((uint)lo + (uint)hi) >> 1);
+                var sub = subs[mid];
+                if (sub.Id < id) { lo = mid + 1; continue; }
+                if (sub.Id > id) { hi = mid - 1; continue; }
+                if (sub.Fn == null) return;   // Already unsubscribed
+                sub.Fn = null;  // An in-flight dispatch still holds its own copy
+                subs[mid] = sub;
+                deadCount++;
+                return;
+            }
+        }
+
+        // Sweep out the tombstoned slots, packing the survivors down
+        void Compact() {
+            // Not worth the walk until the tombstones outnumber the live slots
+            if (deadCount * 2 <= subs.Count) return;
+            var write = 0;
+            for (var read = 0; read < subs.Count; read++) {
+                if (subs[read].Fn == null) continue;
+                subs[write++] = subs[read];
+            }
+            subs.RemoveRange(write, subs.Count - write);
+            deadCount = 0;
         }
 
         SpokeHandle Subscribe(Subscription sub) {
             // Nothing else sweeps a trigger that gets subscribed and unsubscribed but never invoked
-            subs.Compact();
+            Compact();
             subs.Add(sub);
             return SpokeHandle.Of(sub.Id, _unsub);
         }
 
-        // Internal representation of a subscription, either with or without payload.
-        // Also of a dependant, which is always without
+        // Internal representation of a subscription, either with or without payload
         struct Subscription {
             public long Id;
             public Delegate Fn;     // Action<T> or Action. Null marks an unsubscribed slot
@@ -214,61 +208,6 @@ namespace Spoke {
                 } else if (Fn is Action plain) {
                     plain();
                 }
-            }
-        }
-
-        // Subscriptions in the order they were added. Removing one tombstones its slot (nulling
-        // its action) rather than moving the others, and Compact() sweeps the tombstones out.
-        sealed class SlotList {
-            List<Subscription> slots = new List<Subscription>();
-            int deadCount;
-
-            public int Count => slots.Count;
-            public Subscription this[int index] => slots[index];
-
-            public void Add(Subscription sub) => slots.Add(sub);
-            public void CopyTo(List<Subscription> target) => target.AddRange(slots);
-
-            // Ids ascend with slot order, so the slot can be found by binary search
-            public void Remove(long id) {
-                var lo = 0;
-                var hi = slots.Count - 1;
-                while (lo <= hi) {
-                    var mid = (int)(((uint)lo + (uint)hi) >> 1);
-                    var slot = slots[mid];
-                    if (slot.Id < id) { lo = mid + 1; continue; }
-                    if (slot.Id > id) { hi = mid - 1; continue; }
-                    if (slot.Fn != null) Tombstone(mid);
-                    return;
-                }
-            }
-
-            // Removes every subscription of the given action
-            public void Remove(Delegate action) {
-                if (action == null) return;
-                for (var i = 0; i < slots.Count; i++) {
-                    if (slots[i].Fn == action) Tombstone(i);
-                }
-            }
-
-            // Sweeps out the tombstones, packing the survivors down
-            public void Compact() {
-                // Not worth the walk until the tombstones outnumber the live slots
-                if (deadCount * 2 <= slots.Count) return;
-                var write = 0;
-                for (var read = 0; read < slots.Count; read++) {
-                    if (slots[read].Fn == null) continue;
-                    slots[write++] = slots[read];
-                }
-                slots.RemoveRange(write, slots.Count - write);
-                deadCount = 0;
-            }
-
-            void Tombstone(int index) {
-                var slot = slots[index];
-                slot.Fn = null;
-                slots[index] = slot;
-                deadCount++;
             }
         }
     }
