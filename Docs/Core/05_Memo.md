@@ -20,9 +20,9 @@ The value produced by the memo is wrapped in an `ISignal`, so it can be used as 
 
 A memo is attached to the effect that created it, and disposed with it. But the tree doesn't run it. When a signal changes, the memos that depend on it are brought up to date first, in the order they were created, and only then do effects run. So an effect never sees a memo that's out of date.
 
-Inside `SpokeRuntime.Batch()`, memos keep their values until the batch finishes. Then they're brought up to date once, with every change the batch made.
-
 It also means a memo doesn't need a tree. You can create one anywhere.
+
+Inside `SpokeRuntime.Batch()`, memos keep their values until the batch finishes. Then they're brought up to date once, with every change the batch made.
 
 ---
 
@@ -126,7 +126,7 @@ s.Memo(s => {
 });
 ```
 
-In Spoke, there's nothing stopping you running impure functions in Memos. But there are reasons not to. A memo runs whenever its value needs to be brought up to date, which won't always be when you expect. It could be in the middle of an effect that just changed one of its dependencies. And a memo that changes a signal it depends on will keep invalidating itself, until Spoke stops it with an error.
+In Spoke, there's nothing stopping you running impure functions in Memos. But a memo that changes a signal it depends on will keep invalidating itself, until Spoke stops it with an error.
 
 ---
 

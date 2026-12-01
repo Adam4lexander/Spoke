@@ -13,7 +13,7 @@ namespace Spoke {
     ///
     /// A memo computes when it's created. From then on, a dependency that changes marks it out of
     /// date, and it recomputes before any tree ticks. So an effect only ever sees memos that are up
-    /// to date. A memo made with s.Memo() is attached to its tree, but the tree doesn't tick it.
+    /// to date.
     ///
     /// Memos recompute in the order they were created, so a memo runs after the memos it was built from.
     /// </summary>
@@ -40,7 +40,7 @@ namespace Spoke {
 
         string name;
         DependencyTracker tracker;
-        List<Action> cleanups;      // Declared by the last run. Null until one is declared
+        List<Action> cleanups;      // Declared by the last run
         Exception fault;            // Thrown by the last run, rethrown to anyone reading the memo
         long order = createdCount++;
         bool isOutOfDate;
@@ -78,10 +78,8 @@ namespace Spoke {
         /// <summary>Notifies subscribers that the value changed.</summary>
         protected abstract void Notify();
 
-        // Position in the order memos recompute
         internal long Order => order;
 
-        // Throws if the value can't be read right now
         protected void CheckReadable() {
             if (isComputing) {
                 throw new InvalidOperationException($"Memo '{this}' was read while it was computing. A memo can't depend on itself.");
@@ -91,7 +89,6 @@ namespace Spoke {
             }
         }
 
-        // A dependency has changed
         void MarkOutOfDate() {
             if (isDisposed || isOutOfDate) return;
             isOutOfDate = true;

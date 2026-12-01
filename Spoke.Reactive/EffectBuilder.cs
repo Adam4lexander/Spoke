@@ -76,8 +76,6 @@ namespace Spoke {
         public static void Subscribe<T>(this EffectBuilder s, ITrigger<T> trigger, Action<T> action)
             => s.Use(trigger != null ? trigger.Subscribe(action) : default);
 
-        // Memos aren't epochs, so they're owned as disposables instead of being attached with Call
-
         public static ISignal<T> Memo<T>(this EffectBuilder s, MemoBlock<T> selector, params ITrigger[] triggers)
             => s.Use(new Memo<T>("Memo", selector, triggers));
 
