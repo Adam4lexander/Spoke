@@ -44,27 +44,17 @@ namespace Spoke {
     // the same order rebinds nothing. Reading one twice simply takes two slots
     internal class DependencyTracker : IDisposable {
         Action schedule;
-        // Optional. Makes a second subscription to a dependency, held for as long as the first
-        Func<ITrigger, SpokeHandle> link;
-        List<Slot> staticSlots = new List<Slot>();
-        List<Slot> dynamicSlots = new List<Slot>();
+        List<SpokeHandle> staticHandles = new List<SpokeHandle>();
+        List<(ITrigger t, SpokeHandle h)> dynamicHandles = new List<(ITrigger t, SpokeHandle h)>();
         List<Action> slotCallbacks = new List<Action>();
         int depIndex;
 
-        public DependencyTracker(Action schedule, Func<ITrigger, SpokeHandle> link = null) {
+        public DependencyTracker(Action schedule) {
             this.schedule = schedule;
-            this.link = link;
         }
 
-        // The dependencies in the order they were read: the static ones, then the last run's dynamic ones
-        public int Count => staticSlots.Count + dynamicSlots.Count;
-
-        public ITrigger this[int index] => index < staticSlots.Count
-            ? staticSlots[index].Trigger
-            : dynamicSlots[index - staticSlots.Count].Trigger;
-
         public void AddStatic(ITrigger trigger) {
-            staticSlots.Add(Bind(trigger, schedule));
+            staticHandles.Add(trigger.Subscribe(schedule));
         }
 
         public void BeginDynamic() {
@@ -72,45 +62,26 @@ namespace Spoke {
         }
 
         public void AddDynamic(ITrigger trigger) {
-            if (depIndex >= dynamicSlots.Count) {
-                dynamicSlots.Add(Bind(trigger, ScheduleFromIndex(depIndex)));
-            } else if (dynamicSlots[depIndex].Trigger != trigger) {
-                dynamicSlots[depIndex].Unbind();
-                dynamicSlots[depIndex] = Bind(trigger, ScheduleFromIndex(depIndex));
+            if (depIndex >= dynamicHandles.Count) {
+                dynamicHandles.Add((trigger, trigger.Subscribe(ScheduleFromIndex(depIndex))));
+            } else if (dynamicHandles[depIndex].t != trigger) {
+                dynamicHandles[depIndex].h.Dispose();
+                dynamicHandles[depIndex] = (trigger, trigger.Subscribe(ScheduleFromIndex(depIndex)));
             }
             depIndex++;
         }
 
         public void EndDynamic() {
-            while (dynamicSlots.Count > depIndex) {
-                dynamicSlots[dynamicSlots.Count - 1].Unbind();
-                dynamicSlots.RemoveAt(dynamicSlots.Count - 1);
+            while (dynamicHandles.Count > depIndex) {
+                dynamicHandles[dynamicHandles.Count - 1].h.Dispose();
+                dynamicHandles.RemoveAt(dynamicHandles.Count - 1);
             }
         }
 
         public void Dispose() {
-            foreach (var slot in staticSlots) slot.Unbind();
-            foreach (var slot in dynamicSlots) slot.Unbind();
-            staticSlots.Clear(); dynamicSlots.Clear();
-        }
-
-        Slot Bind(ITrigger trigger, Action action) {
-            return new Slot {
-                Trigger = trigger,
-                Handle = trigger.Subscribe(action),
-                Link = link != null ? link(trigger) : default
-            };
-        }
-
-        struct Slot {
-            public ITrigger Trigger;
-            public SpokeHandle Handle;
-            public SpokeHandle Link;
-
-            public void Unbind() {
-                Handle.Dispose();
-                Link.Dispose();
-            }
+            foreach (var handle in staticHandles) handle.Dispose();
+            foreach (var handle in dynamicHandles) handle.h.Dispose();
+            staticHandles.Clear(); dynamicHandles.Clear();
         }
 
         // Dependencies may fire while we're in the middle of refreshing them

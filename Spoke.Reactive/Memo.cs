@@ -11,17 +11,13 @@ namespace Spoke {
     /// - Use Memo.Create() to create a memo that isn't attached to a tree. Dispose it when you're done
     /// - Use s.Memo() to create a memo that's disposed with the block that created it
     ///
-    /// A memo made with s.Memo() is attached to its tree, but the tree doesn't tick it. Memos form
-    /// their own dependency graph, which settles before the Spoke runtime ticks any tree. So an
-    /// effect only ever sees memos that are up to date.
+    /// A memo computes when it's created. From then on, a dependency that changes marks it out of
+    /// date, and it recomputes before any tree ticks. So an effect only ever sees memos that are up
+    /// to date. A memo made with s.Memo() is attached to its tree, but the tree doesn't tick it.
     ///
-    /// When a signal changes, every memo downstream of it is marked before anything recomputes:
-    /// - Dirty, if it read that signal directly. It must recompute
-    /// - Check, if it only reads memos that are in doubt. It recomputes if one of them really changes
-    /// A memo that's read while marked brings itself up to date first. That's what lets the graph
-    /// settle in any order without a memo ever computing from a value that's out of date.
+    /// Memos recompute in the order they were created, so a memo runs after the memos it was built from.
     /// </summary>
-    public abstract class Memo : IDisposable, Memo.Friend, SpokeRuntime.PreFlush {
+    public abstract class Memo : IDisposable, Memo.Friend {
 
         // Internal methods used by MemoBuilder only
         internal interface Friend {
@@ -37,33 +33,25 @@ namespace Spoke {
         public static Memo<T> Create<T>(string name, MemoBlock<T> selector, params ITrigger[] triggers)
             => new Memo<T>(name, selector, triggers);
 
-        enum Status : byte { Clean, Check, Dirty }
+        // Guards against a memo that keeps invalidating itself, which would never let the trees tick
+        const int MaxRunsPerSettle = 1000;
 
-        // Guards against a memo that keeps invalidating itself, which would never let the graph settle
-        const int MaxRunsPerPreFlush = 1000;
+        static long createdCount;
 
         string name;
-        // Subscribes to every dependency, to hear when it changes. For one that's a memo, it also
-        // holds a subscription to that memo's invalidated trigger, to hear when it's in doubt
         DependencyTracker tracker;
-        Trigger invalidated;        // Tells the memos that depend on this one when it stops being Clean. Null until one does
         List<Action> cleanups;      // Declared by the last run. Null until one is declared
-        Action _markCheck;
-        Action _settle;
         Exception fault;            // Thrown by the last run, rethrown to anyone reading the memo
-        Status status = Status.Dirty; // Dirty until the first run
+        long order = createdCount++;
+        bool isOutOfDate;
         bool isComputing;
-        bool isValidating;
-        bool isQueued;              // Waiting in the runtime's pre-flush queue
         bool isDisposed;
-        long preFlushSeen = -1;     // SpokeRuntime.PreFlushCount when the runtime last ran this memo
-        int runsThisPreFlush;
+        long settleSeen = -1;       // MemoRuntime.SettleCount when this memo last ran in a settle
+        int runsThisSettle;
 
         internal Memo(string name, IEnumerable<ITrigger> triggers) {
             this.name = name;
-            _markCheck = MarkCheck;
-            _settle = Settle;
-            tracker = new DependencyTracker(MarkDirty, LinkUpstream);
+            tracker = new DependencyTracker(MarkOutOfDate);
             if (triggers != null) {
                 foreach (var trigger in triggers) tracker.AddStatic(trigger);
             }
@@ -90,123 +78,47 @@ namespace Spoke {
         /// <summary>Notifies subscribers that the value changed.</summary>
         protected abstract void Notify();
 
-        // Called by the subclass constructor, once it's ready to compute.
-        // The first run waits for the code that created the memo to finish, the same as a child
-        // epoch would. Outside of Spoke there's nothing to wait for, so it runs right away.
-        // Reading the memo before then runs it early.
-        protected void Start() {
-            (SpokeRuntime.Local as SpokeRuntime.Friend).AfterCurrentFrame(_settle);
-        }
+        // Position in the order memos recompute
+        internal long Order => order;
 
-        // Brings the memo up to date, so its value can be read.
-        protected void EnsureFresh(bool rethrowFault) {
+        // Throws if the value can't be read right now
+        protected void CheckReadable() {
             if (isComputing) {
                 throw new InvalidOperationException($"Memo '{this}' was read while it was computing. A memo can't depend on itself.");
             }
-            // Read by something it asked to update. Its current value is all there is to give
-            if (isValidating) return;
-            Update();
-            if (rethrowFault && fault != null) {
+            if (fault != null) {
                 throw new InvalidOperationException($"Memo '{this}' faulted on its last run", fault);
             }
         }
 
-        // A signal this memo read has changed. It must recompute.
-        void MarkDirty() {
-            if (isDisposed) return;
-            var wasClean = status == Status.Clean;
-            status = Status.Dirty;
-            if (wasClean) Invalidate();
+        // A dependency has changed
+        void MarkOutOfDate() {
+            if (isDisposed || isOutOfDate) return;
+            isOutOfDate = true;
+            // One that changes during the run is picked up when the run ends
+            if (!isComputing) MemoRuntime.Schedule(this);
         }
 
-        // A memo this one read is in doubt. It must recompute if that memo really changes.
-        void MarkCheck() {
-            if (isDisposed || status != Status.Clean) return;
-            status = Status.Check;
-            Invalidate();
-        }
-
-        // This memo just stopped being Clean. Queue it to run before any tree does, and put the
-        // memos downstream of it in doubt.
-        void Invalidate() {
-            var runtime = SpokeRuntime.Local as SpokeRuntime.Friend;
-            // Held, so that everything downstream is marked before any of it runs
-            runtime.Hold();
-            try {
-                Enqueue();
-                invalidated?.Invoke();
-            } finally {
-                runtime.Release();
+        // Called by MemoRuntime, when it's this memo's turn to recompute
+        internal void Run() {
+            if (isDisposed || !isOutOfDate) return;
+            if (settleSeen != MemoRuntime.SettleCount) {
+                settleSeen = MemoRuntime.SettleCount;
+                runsThisSettle = 0;
             }
-        }
-
-        void Enqueue() {
-            if (isQueued) return;
-            isQueued = true;
-            (SpokeRuntime.Local as SpokeRuntime.Friend).SchedulePreFlush(this);
-        }
-
-        void SpokeRuntime.PreFlush.Run() {
-            isQueued = false;
-            if (isDisposed || status == Status.Clean) return;
-            // Marked again while it's in the middle of updating. It queues itself when it's done
-            if (isComputing || isValidating) return;
-            var preFlush = (SpokeRuntime.Local as SpokeRuntime.Friend).PreFlushCount;
-            if (preFlushSeen != preFlush) {
-                preFlushSeen = preFlush;
-                runsThisPreFlush = 0;
-            }
-            if (++runsThisPreFlush > MaxRunsPerPreFlush) {
-                // Left faulted and Clean, so the graph can settle. It runs again when a dependency changes
-                status = Status.Clean;
+            if (++runsThisSettle > MaxRunsPerSettle) {
+                // Left faulted, so the trees can tick. It runs again when a dependency changes
+                isOutOfDate = false;
                 fault = new InvalidOperationException($"Memo '{this}' kept invalidating itself - possible infinite loop");
                 SpokeError.Log($"Memo '{this}' faulted", fault);
                 return;
             }
-            Settle();
-        }
-
-        // Brings the memo up to date with nobody waiting to read it. So there's nobody to throw a
-        // fault to, and it's logged instead.
-        void Settle() {
-            if (Update() && fault != null) {
-                SpokeError.Log($"Memo '{this}' faulted", fault);
-            }
-        }
-
-        // Brings the memo up to date. Returns true if that took a run.
-        bool Update() {
-            if (isDisposed || status == Status.Clean) return false;
-            if (status == Status.Check) {
-                // Only memos upstream are in doubt. Bring them up to date in the order they were
-                // read. One that really changes marks this memo Dirty, and the rest can wait for
-                // the run to read them.
-                isValidating = true;
-                try {
-                    for (var i = 0; i < tracker.Count && status == Status.Check; i++) {
-                        if (!(tracker[i] is Memo memo)) continue;
-                        try {
-                            memo.EnsureFresh(rethrowFault: false);
-                        } catch (Exception) {
-                            status = Status.Dirty; // The run will meet the same error, and record it
-                        }
-                    }
-                } finally {
-                    isValidating = false;
-                }
-                if (status == Status.Check) {
-                    status = Status.Clean; // Nothing upstream changed after all
-                    return false;
-                }
-            }
             Recompute();
-            // Marked again by something its own run changed. It can't settle until it runs again
-            if (status != Status.Clean) Enqueue();
-            return true;
         }
 
-        void Recompute() {
-            status = Status.Clean; // A dependency that fires from here on marks it again
+        // Also called by the subclass constructor, once it's ready to compute
+        protected void Recompute() {
+            isOutOfDate = false;
             isComputing = true;
             var hadFault = fault != null;
             var changed = false;
@@ -217,21 +129,15 @@ namespace Spoke {
                 fault = null;
             } catch (Exception e) {
                 fault = e;
+                SpokeError.Log($"Memo '{this}' faulted", e);
             } finally {
                 tracker.EndDynamic();
                 isComputing = false;
             }
-            // Subscribers are notified last, when the memo is safe to read again. Faulting or
-            // recovering counts as a change, because readers need to find out
+            var changedOwnDependency = isOutOfDate;
+            // Faulting or recovering counts as a change, because readers need to find out
             if (changed || hadFault != (fault != null)) Notify();
-        }
-
-        // Called by the tracker for each dependency it subscribes to. If the dependency is a memo,
-        // this also subscribes to hear when that memo is in doubt.
-        SpokeHandle LinkUpstream(ITrigger trigger) {
-            if (!(trigger is Memo memo)) return default;
-            if (memo.invalidated == null) memo.invalidated = Trigger.Create();
-            return memo.invalidated.Subscribe(_markCheck);
+            if (changedOwnDependency) MemoRuntime.Schedule(this);
         }
 
         void RunCleanups() {
@@ -271,17 +177,16 @@ namespace Spoke {
         MemoBlock<T> selector;
         T value;
 
-        /// <summary>The current value of the memo, brought up to date with its dependencies first</summary>
         public T Now {
             get {
-                EnsureFresh(rethrowFault: true);
+                CheckReadable();
                 return value;
             }
         }
 
         public Memo(string name, MemoBlock<T> selector, params ITrigger[] triggers) : base(name, triggers) {
             this.selector = selector;
-            Start();
+            Recompute();
         }
 
         protected override bool Compute(MemoBuilder s) {
@@ -296,20 +201,13 @@ namespace Spoke {
             trigger.Invoke(value);
         }
 
-        // Subscribing runs the memo if it hasn't yet. Until it has run, it doesn't know its
-        // dependencies, so it couldn't notice a change
+        /// <summary>Subscribes to value changes, returns unsubscribe handle</summary>
+        public SpokeHandle Subscribe(Action action)
+            => trigger.Subscribe(action);
 
         /// <summary>Subscribes to value changes, returns unsubscribe handle</summary>
-        public SpokeHandle Subscribe(Action action) {
-            EnsureFresh(rethrowFault: false);
-            return trigger.Subscribe(action);
-        }
-
-        /// <summary>Subscribes to value changes, returns unsubscribe handle</summary>
-        public SpokeHandle Subscribe(Action<T> action) {
-            EnsureFresh(rethrowFault: false);
-            return trigger.Subscribe(action);
-        }
+        public SpokeHandle Subscribe(Action<T> action)
+            => trigger.Subscribe(action);
 
         /// <summary>Unsubscribe the action. Prefer SpokeHandle.Dispose() instead</summary>
         public void Unsubscribe(Action action)
@@ -336,15 +234,45 @@ namespace Spoke {
         /// The memo will recompute when the signal changes value
         /// </summary>
         public U D<U>(ISignal<U> signal) {
-            // Read before subscribing. Reading a memo may bring it up to date, and that change is
-            // already in the value read here. It shouldn't count as a change since
-            var now = signal.Now;
             (memo as Memo.Friend).AddDynamicTrigger(signal);
-            return now;
+            return signal.Now;
         }
 
         /// <summary>Attach a cleanup function, executed before the memo recomputes or is disposed</summary>
         public void OnCleanup(Action fn)
             => (memo as Memo.Friend).OnCleanup(fn);
+    }
+
+    // The memos' own runtime. It holds the memos that are out of date, and recomputes them in the
+    // order they were created. To the Spoke runtime it's one tree, in a flush layer ahead of every
+    // other tree. That's what brings memos up to date before any effect runs.
+    internal static class MemoRuntime {
+        static Heap<Memo> outOfDate = new Heap<Memo>((a, b) => a.Order.CompareTo(b.Order));
+        static SpokeTree tree;
+        static Action requestTick;
+        static bool isSettling;
+
+        // Number of times the tree has ticked. Memos use it to tell one tick from the next
+        public static long SettleCount { get; private set; }
+
+        public static void Schedule(Memo memo) {
+            outOfDate.Insert(memo);
+            if (isSettling) return; // The tick that's running will get to it
+            if (tree == null || tree.Fault != null) {
+                tree = new SpokeTree<LambdaEpoch>("Memos", new LambdaEpoch("Settle", s => {
+                    requestTick = s.Ports.RequestTick;
+                    return s => {
+                        isSettling = true;
+                        SettleCount++;
+                        try {
+                            while (outOfDate.Count > 0) outOfDate.RemoveMin().Run();
+                        } finally {
+                            isSettling = false;
+                        }
+                    };
+                }), FlushMode.Auto, int.MinValue);
+            }
+            requestTick();
+        }
     }
 }

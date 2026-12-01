@@ -597,7 +597,7 @@ tree.Flush();   // logs: 2 then 3
 
 > '1' wasn't logged on flush because it had already been ticked once
 
-Calling `Tick()` or `Flush()` is guaranteed to happen synchronously. Although an exception will be thrown if re-entrancy is detected. Nested flushes from auto-flushed trees are possible. The manual tree has the same flush layer as the tree created from `SpokeTree.Spawn()`.
+Calling `Tick()` or `Flush()` is guaranteed to happen synchronously. Although an exception will be thrown if re-entrancy is detected. A manual tree has the same flush layer as a tree created from `SpokeTree.SpawnEager()`. Trees created from `SpokeTree.Spawn()` don't flush nested inside a manual flush, and wait for it to finish.
 
 Manually flushed trees are rarely useful with `Spoke.Reactive`. I built it for a procedural generation DSL I was experimenting with. It lets trees be ticked incrementally, step by step. So heavy proc gen logic can be spread across frames without causing lag spikes.
 

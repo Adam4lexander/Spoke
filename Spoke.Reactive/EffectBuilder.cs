@@ -26,11 +26,8 @@ namespace Spoke {
         /// The effect will re-run when the signal changes value
         /// </summary>
         public T D<T>(ISignal<T> signal) {
-            // Read before subscribing. Reading a memo may bring it up to date, and that change is
-            // already in the value read here. It shouldn't count as a change since
-            var now = signal.Now;
             addDynamicTrigger(signal);
-            return now;
+            return signal.Now;
         }
 
         /// <summary>Take ownership of a SpokeHandle for auto-cleanup. SpokeHandle is non-allocating</summary>

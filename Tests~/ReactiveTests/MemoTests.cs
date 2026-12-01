@@ -115,7 +115,7 @@ namespace Spoke.Tests {
             var runs = 0;
 
             using var sum = Memo.Create(s => { runs++; return s.D(a) + s.D(b); });
-            Assert.AreEqual(1, runs, "Outside of Spoke there's nothing to wait for, so it runs when created");
+            Assert.AreEqual(1, runs, "A memo runs when it's created");
             Assert.AreEqual(5, sum.Now);
 
             a.Set(10);
@@ -186,22 +186,7 @@ namespace Spoke.Tests {
                 seen = doubled.Now;
             }));
 
-            Assert.AreEqual(10, seen, "Reading a memo that hasn't run yet runs it");
-        }
-
-        [Test]
-        public void Memo_FirstRun_WaitsForTheBlockThatCreatedIt() {
-            State<int> late = null;
-            ISignal<int> doubled = null;
-
-            // The memo's block reads something that's only assigned further down
-            using var tree = SpokeTree.Spawn(new Effect("root", s => {
-                doubled = s.Memo(s => s.D(late) * 2);
-                late = State.Create(5);
-            }));
-
-            Assert.IsNull(tree.Fault);
-            Assert.AreEqual(10, doubled.Now);
+            Assert.AreEqual(10, seen, "A memo runs when it's created");
         }
 
         [Test]
@@ -242,8 +227,8 @@ namespace Spoke.Tests {
         [Test]
         public void Memos_Settle_WithoutGlitches_WhateverOrderTheyreMarkedIn() {
             // d reads src directly, and also through b → c. The setup makes d subscribe to src
-            // before b does, so d is the first to hear about a change and the first in the queue.
-            // It must still wait for c, or it computes from a c that's out of date.
+            // before b does, so d is the first to hear about a change. It must still run after c,
+            // or it computes from a c that's out of date.
             var src = State.Create(1);
             var bReadsSrc = State.Create(false);
             var runsD = 0;
@@ -284,7 +269,7 @@ namespace Spoke.Tests {
         }
 
         [Test]
-        public void Memo_IsUpToDate_WhenReadInsideABatch() {
+        public void Memo_WaitsForTheBatchToFinish() {
             var a = State.Create(1);
             var b = State.Create(1);
             var runs = 0;
@@ -299,13 +284,73 @@ namespace Spoke.Tests {
             SpokeRuntime.Batch(() => {
                 a.Set(10);
                 b.Set(20);
-                doubledInBatch = doubled.Now; // only reads sum, which hasn't run yet
                 sumInBatch = sum.Now;
+                doubledInBatch = doubled.Now;
             });
 
-            Assert.AreEqual(30, sumInBatch);
-            Assert.AreEqual(60, doubledInBatch);
+            Assert.AreEqual(2, sumInBatch, "Inside the batch, a memo still has the value from before it");
+            Assert.AreEqual(4, doubledInBatch);
+            Assert.AreEqual(30, sum.Now);
+            Assert.AreEqual(60, doubled.Now);
             Assert.AreEqual(1, runs, "Two changes in one batch should cost one run");
+        }
+
+        [Test]
+        public void Effect_ThatSetsAState_SeesItsMemosUpToDate_StraightAfter() {
+            var src = State.Create(1);
+            var seen = new List<string>();
+
+            using var doubled = Memo.Create(s => s.D(src) * 2);
+            using var plusOne = Memo.Create(s => s.D(doubled) + 1);
+            using var tree = SpokeTree.Spawn(new Effect("root", s => {
+                src.Set(10);
+                seen.Add($"{doubled.Now}:{plusOne.Now}");
+            }));
+
+            CollectionAssert.AreEqual(new[] { "20:21" }, seen);
+        }
+
+        [Test]
+        public void Memos_Settle_InsideAManualTreesFlush() {
+            var src = State.Create(1);
+            var seen = new List<string>();
+
+            using var doubled = Memo.Create(s => s.D(src) * 2);
+            // The first effect sets a state. The second runs later in the same flush, and must
+            // find the memo of that state already up to date.
+            var tree = SpokeTree.SpawnManual(new Effect("root", s => {
+                s.Effect(s => src.Set(10));
+                s.Effect(s => seen.Add($"{src.Now}:{doubled.Now}"));
+            }));
+
+            tree.Flush();
+
+            CollectionAssert.AreEqual(new[] { "10:20" }, seen);
+            tree.Dispose();
+        }
+
+        [Test]
+        public void Memo_ReadingAMemoCreatedAfterIt_StillSettlesBeforeAnyTreeTicks() {
+            var src = State.Create(1);
+            var later = State.Create<ISignal<int>>(null);
+            var seen = new List<string>();
+
+            // 'early' is created first, but ends up reading a memo that's created after it. So it
+            // recomputes ahead of that memo, and has to run again once that memo has changed.
+            using var early = Memo.Create(s => {
+                var memo = s.D(later);
+                return s.D(src) + (memo != null ? s.D(memo) : 0);
+            });
+            using var late = Memo.Create(s => s.D(src) * 10);
+            later.Set(late);
+            Assert.AreEqual(1 + 10, early.Now);
+
+            using var tree = SpokeTree.Spawn(new Effect("root", s => seen.Add($"{s.D(src)}:{s.D(early)}")));
+            seen.Clear();
+
+            src.Set(2);
+
+            CollectionAssert.AreEqual(new[] { "2:22" }, seen, "The effect runs once, and only sees the settled value");
         }
 
         [Test]
@@ -342,7 +387,7 @@ namespace Spoke.Tests {
 
             src.Set(-1);
             Assert.IsTrue(Errors.Entries.Exists(e => e.msg.Contains("picky") && e.ex is System.ArgumentException),
-                "With nobody reading it, the fault should be logged");
+                "The fault should be logged");
             var thrown = Assert.Throws<System.InvalidOperationException>(() => { var _ = memo.Now; });
             Assert.IsInstanceOf<System.ArgumentException>(thrown.InnerException);
 
@@ -380,30 +425,6 @@ namespace Spoke.Tests {
             var thrown = Assert.Throws<System.InvalidOperationException>(() => { var _ = memo.Now; });
             StringAssert.Contains("can't depend on itself", thrown.InnerException.Message);
             memo.Dispose();
-        }
-
-        [Test]
-        public void Effect_IsNotRetriggered_ByAMemoItBroughtUpToDateItself() {
-            var src = State.Create(1);
-            var rerun = Trigger.Create();
-            var runs = 0;
-
-            using var doubled = Memo.Create(s => s.D(src) * 2);
-            // Inside the batch the memo is stale when the effect reads it. Reading it runs it, and
-            // the effect has then seen the new value. That mustn't count as a change to react to.
-            using var tree = SpokeTree.Spawn(new Effect("root", s => {
-                runs++;
-                SpokeRuntime.Batch(() => {
-                    src.Set(src.Now + 1);
-                    s.D(doubled);
-                });
-            }, rerun));
-            Assert.AreEqual(1, runs);
-
-            rerun.Invoke();
-
-            Assert.AreEqual(2, runs);
-            Assert.IsNull(tree.Fault);
         }
 
         [Test]

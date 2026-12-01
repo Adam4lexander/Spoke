@@ -18,7 +18,9 @@ Memos are blocks of code that calculate and return a value anytime their depende
 
 The value produced by the memo is wrapped in an `ISignal`, so it can be used as a dependency in effects and other memos.
 
-A memo is attached to the effect that created it, and disposed with it. But the tree doesn't run it. Memos form their own dependency graph, which Spoke settles before it ticks any tree. When a signal changes, the memos that depend on it are brought up to date first, and only then do effects run. So an effect never sees a memo that's out of date.
+A memo is attached to the effect that created it, and disposed with it. But the tree doesn't run it. When a signal changes, the memos that depend on it are brought up to date first, in the order they were created, and only then do effects run. So an effect never sees a memo that's out of date.
+
+Inside `SpokeRuntime.Batch()`, memos keep their values until the batch finishes. Then they're brought up to date once, with every change the batch made.
 
 It also means a memo doesn't need a tree. You can create one anywhere.
 
@@ -83,7 +85,7 @@ MemoBlock<int> block = (MemoBuilder s) => {
 
 `MemoBlock<T>` is a function delegate assigned to the `Memo<T>`. Just like an `EffectBlock` is assigned to an `Effect`.
 
-`MemoBlock<T>` is run once to initialize the signal's value. That happens when the block that created the memo finishes, or sooner if something reads the memo first. A memo created outside of Spoke runs right away. Then it's run again each time any dependencies change.
+`MemoBlock<T>` is run once when the memo is created, which initializes the signal's value. Then it's run again each time any dependencies change.
 
 ---
 
