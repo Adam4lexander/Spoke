@@ -142,10 +142,10 @@ namespace Spoke {
             => new SpokeTree<T>(name, root, FlushMode.Auto, -1, services);
 
         public static SpokeTree<T> SpawnManual<T>(T root, params object[] services) where T : Epoch
-            => new SpokeTree<T>("SpokeTree (Manual)", root, FlushMode.Manual, int.MinValue, services);
+            => new SpokeTree<T>("SpokeTree (Manual)", root, FlushMode.Manual, -1, services);
 
         public static SpokeTree<T> SpawnManual<T>(string name, T root, params object[] services) where T : Epoch
-            => new SpokeTree<T>(name, root, FlushMode.Manual, int.MinValue, services);
+            => new SpokeTree<T>(name, root, FlushMode.Manual, -1, services);
 
         /// <summary>Flush policy for this tree (Auto or Manual).</summary>
         public FlushMode FlushMode { get; protected set; }

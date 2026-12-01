@@ -77,10 +77,10 @@ namespace Spoke {
             => s.Use(trigger != null ? trigger.Subscribe(action) : default);
 
         public static ISignal<T> Memo<T>(this EffectBuilder s, MemoBlock<T> selector, params ITrigger[] triggers)
-            => s.Call(new Memo<T>("Memo", selector, triggers));
+            => s.Use(new Memo<T>("Memo", selector, triggers));
 
         public static ISignal<T> Memo<T>(this EffectBuilder s, string name, MemoBlock<T> selector, params ITrigger[] triggers)
-            => s.Call(new Memo<T>(name, selector, triggers));
+            => s.Use(new Memo<T>(name, selector, triggers));
 
         public static ISignal<T> Effect<T>(this EffectBuilder s, EffectBlock<T> block, params ITrigger[] triggers)
             => s.Call(new Effect<T>("Effect", block, triggers));
