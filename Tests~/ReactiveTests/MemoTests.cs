@@ -446,6 +446,49 @@ namespace Spoke.Tests {
         }
 
         [Test]
+        public void Memos_InACycle_AreStopped_AndRecoverOnceItsBroken() {
+            Errors.ExpectErrors();
+            var src = State.Create(1);
+            var readsB = State.Create(false);
+            var runs = 0;
+            Memo<int> b = null;
+
+            using var a = Memo.Create("a", s => { runs++; return s.D(src) + (s.D(readsB) ? s.D(b) : 0); });
+            b = Memo.Create("b", s => s.D(a) + 1);
+            runs = 0;
+
+            // From here a reads b, and b reads a. Each one changing makes the other change
+            readsB.Set(true);
+
+            Assert.Less(runs, 5000, "The cycle should be stopped");
+            Assert.IsTrue(Errors.Entries.Exists(e => e.ex.Message.Contains("without settling")));
+            Assert.Throws<System.InvalidOperationException>(() => { var _ = a.Now; });
+            Assert.Throws<System.InvalidOperationException>(() => { var _ = b.Now; }, "Every memo in the cycle should be left faulted");
+
+            readsB.Set(false);
+
+            Assert.AreEqual(1, a.Now);
+            Assert.AreEqual(2, b.Now);
+            b.Dispose();
+        }
+
+        [Test]
+        public void Effect_ThatFeedsAMemoItReads_IsStoppedByItsTree() {
+            Errors.ExpectErrors();
+            var src = State.Create(0);
+            var runs = 0;
+
+            using var plusOne = Memo.Create(s => s.D(src) + 1);
+            // Each run changes the memo the effect depends on, which runs the effect again
+            using var tree = SpokeTree.Spawn(new Effect("root", s => {
+                if (++runs < 5000) src.Set(s.D(plusOne));
+            }));
+
+            Assert.Less(runs, 5000, "The tree's loop guard should stop the effect");
+            Assert.IsNotNull(tree.Fault);
+        }
+
+        [Test]
         public void MemoBuilder_ThrowsWhenUsedOutsideItsBlock() {
             var src = State.Create(1);
             MemoBuilder captured = default;

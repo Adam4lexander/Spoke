@@ -126,7 +126,7 @@ s.Memo(s => {
 });
 ```
 
-In Spoke, there's nothing stopping you running impure functions in Memos. But a memo that changes a signal it depends on will keep invalidating itself, until Spoke stops it with an error.
+In Spoke, there's nothing stopping you running impure functions in Memos. But a memo that changes a signal it depends on will keep invalidating itself, until Spoke stops it with an error. The same happens to memos that depend on each other in a cycle.
 
 ---
 
